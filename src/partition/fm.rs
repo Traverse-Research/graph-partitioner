@@ -32,9 +32,15 @@ pub fn fm_2way_cut_refine(
         .min(2 * (graph.part_weights[0] + graph.part_weights[1]) / num_vertices.max(1) as Idx);
     let origdiff = (itarget_part_weights[0] - graph.part_weights[0]).abs();
 
-    let mut moved = vec![-1 as Idx; num_vertices];
-    let mut swaps = vec![0 as Idx; num_vertices];
-    let mut queues = [PQueue::new(num_vertices), PQueue::new(num_vertices)];
+    let mut moved = ctrl.take_ivec(num_vertices, -1);
+    let mut swaps = ctrl.take_ivec_uninit(num_vertices);
+    // Sized to the boundary, which is far smaller than the vertex count.
+    let mut perm = ctrl.take_ivec_uninit(0);
+    let [mut q0, mut q1] = [
+        ctrl.take_pqueue(num_vertices),
+        ctrl.take_pqueue(num_vertices),
+    ];
+    let queues = [&mut q0, &mut q1];
 
     for _pass in 0..niter {
         let initcut = graph.edge_cut;
@@ -48,7 +54,9 @@ pub fn fm_2way_cut_refine(
 
         // Insert boundary vertices into PQs
         let num_boundary = graph.num_boundary as usize;
-        let mut perm = vec![0 as Idx; num_boundary];
+        if perm.len() < num_boundary {
+            perm.resize(num_boundary, 0);
+        }
         if num_boundary < 10 {
             ctrl.rng
                 .rand_array_permute(num_boundary, &mut perm, 0, true);
@@ -237,6 +245,12 @@ pub fn fm_2way_cut_refine(
             break;
         }
     }
+
+    ctrl.give_pqueue(q0);
+    ctrl.give_pqueue(q1);
+    ctrl.give_ivec(moved);
+    ctrl.give_ivec(swaps);
+    ctrl.give_ivec(perm);
 }
 
 /// FM_2WayRefine dispatcher: calls FM_2WayCutRefine for ncon==1,
@@ -284,7 +298,10 @@ pub fn fm_mc_2way_cut_refine(
     let ffactor: Real = 0.5 / (20.0f64.max(num_vertices as f64)) as Real;
 
     // Initialize 2*ncon queues
-    let mut queues: Vec<PQueue> = (0..2 * ncon).map(|_| PQueue::new(num_vertices)).collect();
+    let mut queues: Vec<PQueue> = Vec::with_capacity(2 * ncon);
+    for _ in 0..2 * ncon {
+        queues.push(ctrl.take_pqueue(num_vertices));
+    }
 
     // Compute qnum for each vertex
     let mut qnum = vec![0usize; num_vertices];
@@ -540,5 +557,8 @@ pub fn fm_mc_2way_cut_refine(
         }
     }
 
+    for q in queues {
+        ctrl.give_pqueue(q);
+    }
     let _ = origbal; // suppress unused warning
 }

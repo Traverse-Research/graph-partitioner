@@ -540,3 +540,42 @@ pub fn meshlet_grid_dual_247t_2p() -> (Vec<i32>, Vec<i32>) {
     ];
     (xadj, adjacency)
 }
+
+/// Meshlet cluster-adjacency graph, in the shape the meshlet-DAG builder feeds
+/// to `part_kway`: degree ~8, weighted by shared-boundary count, and
+/// partitioned into `n / 2.7`-ish parts (a handful of clusters per group).
+/// Returns (xadj, adjncy, adjwgt).
+#[allow(dead_code)]
+pub fn meshlet_cluster_graph(rows: usize, cols: usize) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
+    let n = rows * cols;
+    let mut xadj = Vec::with_capacity(n + 1);
+    let mut adjncy = Vec::with_capacity(n * 8);
+    let mut adjwgt = Vec::with_capacity(n * 8);
+    xadj.push(0);
+
+    for r in 0..rows as i64 {
+        for c in 0..cols as i64 {
+            for (dr, dc) in [
+                (-1i64, -1i64),
+                (-1, 0),
+                (-1, 1),
+                (0, -1),
+                (0, 1),
+                (1, -1),
+                (1, 0),
+                (1, 1),
+            ] {
+                let (nr, nc) = (r + dr, c + dc);
+                if nr < 0 || nc < 0 || nr >= rows as i64 || nc >= cols as i64 {
+                    continue;
+                }
+                adjncy.push((nr * cols as i64 + nc) as i32);
+                // Diagonal neighbours touch at a corner, orthogonal ones share a run of edges.
+                adjwgt.push(if dr != 0 && dc != 0 { 1 } else { 4 });
+            }
+            xadj.push(adjncy.len() as i32);
+        }
+    }
+
+    (xadj, adjncy, adjwgt)
+}

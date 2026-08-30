@@ -48,8 +48,6 @@ pub struct GraphData {
 
     // Coarsening map: coarse_map[fine_vertex] = coarse_vertex
     pub coarse_map: Vec<Idx>,
-    // matching[v] = matching partner, or v for self-match
-    pub matching: Vec<Idx>,
 
     // (Multi-level chain managed externally via Vec<GraphData>)
 
@@ -80,7 +78,6 @@ impl GraphData {
             edge_cut: 0,
             kway_refinement_info: Vec::new(),
             coarse_map: Vec::new(),
-            matching: Vec::new(),
             total_vertex_weight: Vec::new(),
             inv_total_vertex_weight: Vec::new(),
             label: Vec::new(),
@@ -109,6 +106,13 @@ impl GraphData {
             self.boundary_map[moved_vtx] = pos;
         }
         self.boundary_map[v] = -1;
+    }
+
+    /// Drop everything this level owns. Called once a level has been projected
+    /// onto the next finer one, at which point nothing reads it again; without
+    /// this the whole coarsening chain stays resident through refinement.
+    pub fn release(&mut self) {
+        *self = GraphData::new();
     }
 
     /// Allocate 2-way partition memory.

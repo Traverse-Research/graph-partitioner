@@ -1,20 +1,34 @@
-use crate::ctrl::Control;
+use crate::ctrl::{grow_to, Control, Scratch};
 use crate::graph::setup::setup_graph_total_vertex_weight;
 use crate::graph::GraphData;
 use crate::types::Idx;
 
-const HTLENGTH: usize = (1 << 13) - 1; // 8191
+/// Upper bound on the edge-merging hash table, matching C METIS's HTLENGTH.
+const MAX_HTLENGTH: usize = 1 << 13; // 8192
 
-/// Build a coarsened graph from the matching stored in graph.coarse_map and graph.matching.
+/// Build a coarsened graph from `graph.coarse_map` and `matching`.
 pub fn create_coarse_graph(
-    _ctrl: &mut Control,
+    ctrl: &mut Control,
     graph: &GraphData,
+    matching: &[Idx],
     cnum_vertices: Idx,
 ) -> GraphData {
     let num_vertices = graph.num_vertices as usize;
     let ncon = graph.num_constraints as usize;
     let cnum_vertices_usize = cnum_vertices as usize;
-    let mask = HTLENGTH;
+
+    // Only one coarse vertex's neighbourhood is resident in the table at a
+    // time, so twice the coarse vertex count is always at most half full.
+    // Sizing to the graph instead of a fixed 8192 keeps the probe sequence in
+    // L1 and, more importantly, avoids touching 32 KB per call on the many tiny
+    // graphs at the bottom of the recursive-bisection tree. The output is
+    // unaffected: coarse edges are appended in encounter order regardless of
+    // where they hash.
+    let table_len = cnum_vertices_usize
+        .saturating_mul(2)
+        .next_power_of_two()
+        .clamp(64, MAX_HTLENGTH);
+    let mask = table_len - 1;
 
     let mut cg = GraphData::new();
     cg.num_vertices = cnum_vertices;
@@ -24,18 +38,27 @@ pub fn create_coarse_graph(
     let mut cvertex_weights = vec![0 as Idx; cnum_vertices_usize * ncon];
     let mut cvertex_sizes = vec![0 as Idx; cnum_vertices_usize];
 
-    // Pre-allocate adjacency (will be trimmed)
-    let max_edges = graph.num_edges as usize + 1;
-    let mut cadjacency = vec![0 as Idx; max_edges];
-    let mut cedge_weights = vec![0 as Idx; max_edges];
+    let Scratch {
+        htable,
+        coarse_adjacency: cadjacency,
+        coarse_edge_weights: cedge_weights,
+        ..
+    } = &mut ctrl.scratch;
 
-    // Hash table for edge merging
-    let mut htable = vec![-1_i32; mask + 1];
+    // The contracted graph has at most as many edges as the fine one, plus the
+    // self-loop sentinel.
+    let max_edges = graph.num_edges as usize + 1;
+    grow_to(cadjacency, max_edges);
+    grow_to(cedge_weights, max_edges);
+    // Every user leaves htable all -1, so growing it is enough.
+    if htable.len() < table_len {
+        htable.resize(table_len, -1);
+    }
 
     let mut cnum_edges: usize = 0;
 
-    for v in 0..num_vertices {
-        let u = graph.matching[v] as usize;
+    for (v, &partner) in matching[..num_vertices].iter().enumerate() {
+        let u = partner as usize;
         if u < v {
             continue; // Already processed as part of the pair
         }
@@ -64,49 +87,28 @@ pub fn create_coarse_graph(
         cedge_weights[cnum_edges] = 0;
         cnum_edges += 1;
 
-        // Process edges of v — use slice references to help LLVM elide bounds checks
-        let v_adj = &graph.adjacency[graph.xadj[v] as usize..graph.xadj[v + 1] as usize];
-        let v_ewgt = &graph.edge_weights[graph.xadj[v] as usize..graph.xadj[v + 1] as usize];
-        for (&neighbor, &ew) in v_adj.iter().zip(v_ewgt) {
-            let k = graph.coarse_map[neighbor as usize] as usize;
-            let mut kk = k & mask;
-
-            // Linear probe to find k or empty slot
-            loop {
-                let hv = htable[kk];
-                if hv == -1 {
-                    // New neighbor
-                    htable[kk] = cnum_edges as i32;
-                    cadjacency[cnum_edges] = k as Idx;
-                    cedge_weights[cnum_edges] = ew;
-                    cnum_edges += 1;
-                    break;
-                } else if cadjacency[hv as usize] == k as Idx {
-                    // Existing neighbor, accumulate weight
-                    cedge_weights[hv as usize] += ew;
-                    break;
-                }
-                kk = (kk + 1) & mask;
-            }
-        }
-
-        // Process edges of u (if matched pair)
-        if v != u {
-            let u_adj = &graph.adjacency[graph.xadj[u] as usize..graph.xadj[u + 1] as usize];
-            let u_ewgt = &graph.edge_weights[graph.xadj[u] as usize..graph.xadj[u + 1] as usize];
-            for (&neighbor, &ew) in u_adj.iter().zip(u_ewgt) {
+        // Edges of v, then those of u when v has a distinct matching partner
+        let ends: &[usize] = if v == u { &[v] } else { &[v, u] };
+        for &w in ends {
+            let range = graph.xadj[w] as usize..graph.xadj[w + 1] as usize;
+            let w_adj = &graph.adjacency[range.clone()];
+            let w_ewgt = &graph.edge_weights[range];
+            for (&neighbor, &ew) in w_adj.iter().zip(w_ewgt) {
                 let k = graph.coarse_map[neighbor as usize] as usize;
                 let mut kk = k & mask;
 
+                // Linear probe to find k or an empty slot
                 loop {
                     let hv = htable[kk];
                     if hv == -1 {
+                        // New neighbor
                         htable[kk] = cnum_edges as i32;
                         cadjacency[cnum_edges] = k as Idx;
                         cedge_weights[cnum_edges] = ew;
                         cnum_edges += 1;
                         break;
                     } else if cadjacency[hv as usize] == k as Idx {
+                        // Existing neighbor, accumulate weight
                         cedge_weights[hv as usize] += ew;
                         break;
                     }
@@ -137,16 +139,14 @@ pub fn create_coarse_graph(
         cxadj[cv + 1] = cnum_edges as Idx;
     }
 
-    cadjacency.truncate(cnum_edges);
-    cedge_weights.truncate(cnum_edges);
-
     cg.xadj = cxadj;
-    cg.adjacency = cadjacency;
-    cg.edge_weights = cedge_weights;
+    cg.adjacency = cadjacency[..cnum_edges].to_vec();
+    cg.edge_weights = cedge_weights[..cnum_edges].to_vec();
     cg.vertex_weights = cvertex_weights;
     cg.vertex_sizes = cvertex_sizes;
     cg.num_edges = cnum_edges as Idx;
-    cg.label = vec![0; cnum_vertices_usize];
+    // `label` stays empty: coarse graphs are only consumed by coarsening and
+    // refinement, neither of which reads labels.
 
     setup_graph_total_vertex_weight(&mut cg);
 

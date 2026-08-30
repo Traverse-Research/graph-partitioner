@@ -259,11 +259,11 @@ fn bnd_2way_balance(ctrl: &mut Control, graph: &mut GraphData, ntarget_part_weig
     };
     let to: usize = 1 - from;
 
-    let mut queue = PQueue::new(num_vertices);
-    let mut moved = vec![-1 as Idx; num_vertices];
+    let mut queue = ctrl.take_pqueue(num_vertices);
+    let mut moved = ctrl.take_ivec(num_vertices, -1);
 
     // Permute boundary indices: irandArrayPermute(num_boundary, perm, num_boundary/5, 1)
-    let mut perm = vec![0 as Idx; num_boundary];
+    let mut perm = ctrl.take_ivec_uninit(num_boundary);
     if num_boundary < 10 {
         ctrl.rng
             .rand_array_permute(num_boundary, &mut perm, 0, true);
@@ -372,6 +372,9 @@ fn bnd_2way_balance(ctrl: &mut Control, graph: &mut GraphData, ntarget_part_weig
     }
 
     graph.edge_cut = edge_cut;
+    ctrl.give_pqueue(queue);
+    ctrl.give_ivec(moved);
+    ctrl.give_ivec(perm);
 }
 
 /// General2WayBalance: greedy all-vertex balancing for single-constraint graphs when num_boundary == 0.
@@ -400,11 +403,11 @@ fn general_2way_balance(ctrl: &mut Control, graph: &mut GraphData, ntarget_part_
     };
     let to: usize = 1 - from;
 
-    let mut queue = PQueue::new(num_vertices);
-    let mut moved = vec![-1 as Idx; num_vertices];
+    let mut queue = ctrl.take_pqueue(num_vertices);
+    let mut moved = ctrl.take_ivec(num_vertices, -1);
 
     // Permute vertex indices: irandArrayPermute(num_vertices, perm, num_vertices/5, 1)
-    let mut perm = vec![0 as Idx; num_vertices];
+    let mut perm = ctrl.take_ivec_uninit(num_vertices);
     if num_vertices < 10 {
         ctrl.rng
             .rand_array_permute(num_vertices, &mut perm, 0, true);
@@ -500,6 +503,9 @@ fn general_2way_balance(ctrl: &mut Control, graph: &mut GraphData, ntarget_part_
     }
 
     graph.edge_cut = edge_cut;
+    ctrl.give_pqueue(queue);
+    ctrl.give_ivec(moved);
+    ctrl.give_ivec(perm);
 }
 
 /// McGeneral2WayBalance: multi-constraint 2-way balancing with 2*ncon queues.
@@ -522,7 +528,10 @@ fn mc_general_2way_balance(
     let limit = (0.01 * num_vertices as f64).clamp(15.0, 100.0) as usize;
 
     // Initialize 2*ncon queues
-    let mut queues: Vec<PQueue> = (0..2 * ncon).map(|_| PQueue::new(num_vertices)).collect();
+    let mut queues: Vec<PQueue> = Vec::with_capacity(2 * ncon);
+    for _ in 0..2 * ncon {
+        queues.push(ctrl.take_pqueue(num_vertices));
+    }
     let mut qsizes = vec![0usize; 2 * ncon];
 
     // Compute qnum for each vertex
@@ -777,5 +786,8 @@ fn mc_general_2way_balance(
     }
 
     graph.edge_cut = mincut;
+    for q in queues {
+        ctrl.give_pqueue(q);
+    }
     let _ = rollback_start; // suppress unused warning
 }

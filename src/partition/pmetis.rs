@@ -22,9 +22,9 @@ const LARGE_NUM_INIT_PARTS: Idx = 7;
 /// - Result goes into graph.partition
 pub fn init_kway_partition(ctrl: &mut Control, graph: &mut GraphData, nparts: Idx) {
     let num_vertices = graph.num_vertices as usize;
-    graph.partition = vec![0; num_vertices];
 
     if nparts == 1 {
+        graph.partition = vec![0; num_vertices];
         return;
     }
 
@@ -105,8 +105,9 @@ pub fn init_kway_partition(ctrl: &mut Control, graph: &mut GraphData, nparts: Id
     // sees the same RNG state as C METIS.
     ctrl.rng = pctrl.rng;
 
-    // Copy result into graph.partition
-    graph.partition.copy_from_slice(&part);
+    // Hand the result over; recursive bisection has already released whatever
+    // refinement state the graph was carrying.
+    graph.partition = part;
 }
 
 /// Recursively bisect graph into nparts partitions.
@@ -170,6 +171,17 @@ pub fn mlevel_recursive_bisection(
     // Step 4: If nparts > 2, split and recurse
     if nparts > 2 {
         let (mut lgraph, mut rgraph) = split::split_graph_part(graph);
+
+        // Nothing below reads the parent's refinement state, and it would
+        // otherwise stay resident for the whole subtree. Dropping it here keeps
+        // peak working set proportional to the graph rather than to the graph
+        // times the recursion depth.
+        graph.partition = Vec::new();
+        graph.coarse_map = Vec::new();
+        graph.boundary_map = Vec::new();
+        graph.boundary_list = Vec::new();
+        graph.internal_degree = Vec::new();
+        graph.external_degree = Vec::new();
 
         // Step 5: Scale target_part_weights for recursive calls.
         // C METIS scales tpwgts IN PLACE:
@@ -260,13 +272,14 @@ fn multilevel_bisect(ctrl: &mut Control, graph: &mut GraphData, target_part_weig
     // contains the LAST iteration's partition. It only restores bestwhere if
     // bestobj != curobj (last iteration's obj). We must replicate this.
     let mut last_curobj: Idx = 0;
-    let mut last_where: Vec<Idx> = Vec::new();
 
-    // Step 2: For ncuts iterations
+    // Step 2: For ncuts iterations.
+    // Like C METIS we coarsen and refine `graph` in place: coarsening only writes
+    // coarse_map/matching and refinement only writes partition state, so the CSR
+    // arrays never change and copying them per iteration is pure allocator traffic.
     for i in 0..ncuts {
-        // Step 2a: Make a working copy and coarsen
-        let mut work = clone_graph_for_bisect(graph);
-        let mut levels = coarsen_graph(ctrl, &mut work);
+        // Step 2a: Coarsen
+        let mut levels = coarsen_graph(ctrl, graph);
 
         // Step 2b: Compute niparts based on coarsest graph size
         let niparts = if levels.last().unwrap().num_vertices <= ctrl.coarsen_to {
@@ -284,12 +297,12 @@ fn multilevel_bisect(ctrl: &mut Control, graph: &mut GraphData, target_part_weig
         );
 
         // Step 2d: Refine2Way - uncoarsen and refine through the chain.
-        refine2way::refine_2way(ctrl, &mut work, &mut levels, target_part_weights);
+        refine2way::refine_2way(ctrl, graph, &mut levels, target_part_weights);
 
-        // After refinement, work (orggraph) has the final partition result.
-        let curobj = work.edge_cut;
+        // After refinement, graph (orggraph) has the final partition result.
+        let curobj = graph.edge_cut;
         let curbal = compute_load_imbalance_diff_2way(
-            &work,
+            graph,
             &ctrl.partition_ij_balance_multipliers,
             &ctrl.imbalance_tols,
         );
@@ -303,13 +316,13 @@ fn multilevel_bisect(ctrl: &mut Control, graph: &mut GraphData, target_part_weig
             bestobj = curobj;
             bestbal = curbal;
             if i < ncuts - 1 {
-                best_where = work.partition.clone();
+                best_where.clear();
+                best_where.extend_from_slice(&graph.partition);
             }
         }
 
         // Always track last iteration's result
         last_curobj = curobj;
-        last_where = work.partition;
 
         if bestobj == 0 {
             break;
@@ -320,9 +333,7 @@ fn multilevel_bisect(ctrl: &mut Control, graph: &mut GraphData, target_part_weig
     // C works on same graph, so graph->where has last iteration's result.
     // It only restores bestwhere if bestobj != curobj (last iter's obj).
     if bestobj != last_curobj {
-        graph.partition = best_where;
-    } else {
-        graph.partition = last_where;
+        graph.partition.copy_from_slice(&best_where);
     }
     graph.edge_cut = bestobj;
 }
@@ -354,21 +365,4 @@ fn compute_load_imbalance_diff_2way(
         }
     }
     max_diff
-}
-
-/// Clone graph data for bisection (without coarsening chain).
-fn clone_graph_for_bisect(g: &GraphData) -> GraphData {
-    let mut ng = GraphData::new();
-    ng.num_vertices = g.num_vertices;
-    ng.num_edges = g.num_edges;
-    ng.num_constraints = g.num_constraints;
-    ng.xadj = g.xadj.clone();
-    ng.adjacency = g.adjacency.clone();
-    ng.vertex_weights = g.vertex_weights.clone();
-    ng.vertex_sizes = g.vertex_sizes.clone();
-    ng.edge_weights = g.edge_weights.clone();
-    ng.total_vertex_weight = g.total_vertex_weight.clone();
-    ng.inv_total_vertex_weight = g.inv_total_vertex_weight.clone();
-    ng.label = (0..g.num_vertices).collect();
-    ng
 }

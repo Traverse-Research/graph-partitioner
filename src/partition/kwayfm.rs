@@ -1,7 +1,6 @@
 use crate::ctrl::Control;
 use crate::graph::GraphData;
 use crate::types::{Idx, Real};
-use crate::util::pqueue::PQueue;
 
 const BOUNDARY_REFINE: Idx = 1;
 const BOUNDARY_BALANCE: Idx = 2;
@@ -62,12 +61,12 @@ pub fn greedy_kway_cut_optimize(ctrl: &mut Control, graph: &mut GraphData, niter
             * (1.0 / ubfactor)) as Idx;
     }
 
-    let mut perm = vec![0 as Idx; num_vertices];
+    let mut perm = ctrl.take_ivec_uninit(num_vertices);
     let mut vertex_status = vec![PQ_NOT_PRESENT; num_vertices];
-    let mut update_index = vec![-1 as Idx; num_vertices];
-    let mut update_list = vec![0 as Idx; num_vertices];
+    let mut update_index = ctrl.take_ivec(num_vertices, -1);
+    let mut update_list = ctrl.take_ivec_uninit(num_vertices);
 
-    let mut queue = PQueue::new(num_vertices);
+    let mut queue = ctrl.take_pqueue(num_vertices);
 
     for _pass in 0..niter {
         if omode == MODE_BALANCE {
@@ -347,6 +346,11 @@ pub fn greedy_kway_cut_optimize(ctrl: &mut Control, graph: &mut GraphData, niter
             break;
         }
     }
+
+    ctrl.give_pqueue(queue);
+    ctrl.give_ivec(perm);
+    ctrl.give_ivec(update_index);
+    ctrl.give_ivec(update_list);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -688,12 +692,12 @@ fn greedy_mc_kway_cut_optimize(ctrl: &mut Control, graph: &mut GraphData, niter:
         }
     }
 
-    let mut perm = vec![0 as Idx; num_vertices];
+    let mut perm = ctrl.take_ivec_uninit(num_vertices);
     let mut vertex_status = vec![PQ_NOT_PRESENT; num_vertices];
-    let mut update_index = vec![-1 as Idx; num_vertices];
-    let mut update_list = vec![0 as Idx; num_vertices];
+    let mut update_index = ctrl.take_ivec(num_vertices, -1);
+    let mut update_list = ctrl.take_ivec_uninit(num_vertices);
 
-    let mut queue = PQueue::new(num_vertices);
+    let mut queue = ctrl.take_pqueue(num_vertices);
 
     for _pass in 0..niter {
         // Balance mode: exit as soon as balance is reached (IsBalanced with ffactor=0)
@@ -1079,4 +1083,9 @@ fn greedy_mc_kway_cut_optimize(ctrl: &mut Control, graph: &mut GraphData, niter:
             break;
         }
     }
+
+    ctrl.give_pqueue(queue);
+    ctrl.give_ivec(perm);
+    ctrl.give_ivec(update_index);
+    ctrl.give_ivec(update_list);
 }

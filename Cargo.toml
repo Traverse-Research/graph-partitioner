@@ -27,5 +27,9 @@ metis-sys = { git = "https://github.com/Traverse-Research/metis-rs.git", rev = "
 name = "partition"
 harness = false
 
+[[bench]]
+name = "meshlet_dag"
+harness = false
+
 [profile.release]
 debug = true
