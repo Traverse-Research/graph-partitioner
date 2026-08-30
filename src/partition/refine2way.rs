@@ -34,8 +34,9 @@ pub fn refine_2way(
         {
             let (left, right) = levels.split_at_mut(i + 1);
             let finer = &mut left[i];
-            let coarser = &right[0]; // = levels[i+1]
+            let coarser = &mut right[0]; // = levels[i+1]
             project_2way_partition(finer, coarser);
+            coarser.release();
         }
 
         // Balance and refine at this level
@@ -45,6 +46,7 @@ pub fn refine_2way(
 
     // Final projection: from levels[0] (first coarser level) to graph (finest)
     project_2way_partition(graph, &levels[0]);
+    levels[0].release();
 
     // Balance and refine at the finest level
     balance_2way(ctrl, graph, target_part_weights);

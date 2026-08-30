@@ -2,6 +2,7 @@ use crate::types::Idx;
 
 /// A priority queue (max-heap) keyed by f64, with vertex IDs.
 /// Supports insert, delete, update, and get-max operations.
+#[derive(Default)]
 pub struct PQueue {
     heap: Vec<(f64, Idx)>,
     locator: Vec<i32>, // Maps vertex ID -> index in heap (-1 if not present)
@@ -9,6 +10,9 @@ pub struct PQueue {
 }
 
 impl PQueue {
+    /// Queues on the hot path come from `Control`'s pool; this is only used by
+    /// the unit tests below.
+    #[cfg(test)]
     pub fn new(max_nodes: usize) -> Self {
         PQueue {
             heap: Vec::with_capacity(max_nodes),
@@ -116,6 +120,22 @@ impl PQueue {
             self.locator[node as usize] = -1;
         }
         self.heap.clear();
+    }
+
+    /// Reset and resize for reuse from the scratch pool.
+    ///
+    /// `locator` only grows, and `reset` restores every entry it touched to
+    /// -1, so the all-(-1) invariant carries across reuses.
+    pub fn reset_for(&mut self, max_nodes: usize) {
+        self.reset();
+        if self.locator.len() < max_nodes {
+            self.locator.resize(max_nodes, -1);
+        }
+        // Deliberately no `heap.reserve(max_nodes)`: the heap only ever holds
+        // boundary vertices, a small fraction of the graph, and at 16 bytes an
+        // entry a full-size reservation dominates the pool's footprint.
+        // Pooling lets the capacity settle at the real high-water mark.
+        self.max_nodes = max_nodes;
     }
 
     #[inline]

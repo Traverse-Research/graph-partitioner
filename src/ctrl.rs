@@ -2,6 +2,44 @@ use crate::graph::NeighborPartInfo;
 use crate::option::Options;
 use crate::rng::Rng;
 use crate::types::{Idx, Real};
+use crate::util::pqueue::PQueue;
+
+/// Scratch buffers shared by every coarsening level and every node of the
+/// recursive-bisection tree. Coarsening runs to completion before the tree
+/// recurses, so one set of buffers per `Control` is enough — and reusing them
+/// is what keeps the bottom of the tree (a great many tiny graphs) from
+/// hammering the allocator.
+///
+/// Buffers only ever grow, and callers must treat anything past what they wrote
+/// as garbage. The one exception is `htable`, which every user leaves restored
+/// to all `-1`.
+#[derive(Default)]
+pub struct Scratch {
+    pub htable: Vec<i32>,
+    pub coarse_adjacency: Vec<Idx>,
+    pub coarse_edge_weights: Vec<Idx>,
+    pub matching: Vec<Idx>,
+    pub perm: Vec<Idx>,
+    pub tperm: Vec<Idx>,
+    pub degrees: Vec<Idx>,
+    pub bucket_counts: Vec<usize>,
+    /// Recycled priority queues. `PQueue::new` is the single largest source of
+    /// big allocations on the refinement path — one heap plus one locator per
+    /// queue, per level, per bisection node.
+    pub pqueues: Vec<PQueue>,
+    /// Free list of index vectors for function-scoped refinement scratch.
+    /// Bounded by how many are outstanding at once (a handful), so it holds a
+    /// handful of graph-sized buffers rather than reallocating them per level
+    /// per bisection node.
+    pub ivecs: Vec<Vec<Idx>>,
+}
+
+/// Grow `v` to at least `len`, leaving existing content untouched.
+pub fn grow_to(v: &mut Vec<Idx>, len: usize) {
+    if v.len() < len {
+        v.resize(len, 0);
+    }
+}
 
 /// Internal control structure holding parsed options and runtime state.
 #[expect(dead_code)]
@@ -43,6 +81,8 @@ pub struct Control {
     // K-way neighbor pool
     pub neighbor_pool: Vec<NeighborPartInfo>,
     pub neighbor_pool_pos: usize,
+
+    pub scratch: Scratch,
 }
 
 impl Control {
@@ -108,6 +148,7 @@ impl Control {
             rng,
             neighbor_pool: Vec::new(),
             neighbor_pool_pos: 0,
+            scratch: Scratch::default(),
         }
     }
 
@@ -123,6 +164,51 @@ impl Control {
     pub fn init_neighbor_pool(&mut self, capacity: usize) {
         self.neighbor_pool = vec![NeighborPartInfo::default(); capacity];
         self.neighbor_pool_pos = 0;
+    }
+
+    /// Borrow an index vector whose first `len` elements are all `fill`.
+    ///
+    /// The vector may be longer than `len`; callers index it rather than
+    /// iterating it. Buffers are never truncated, so they settle at the
+    /// high-water mark instead of being re-grown (and re-memset) each time a
+    /// smaller borrow shrinks them.
+    pub fn take_ivec(&mut self, len: usize, fill: Idx) -> Vec<Idx> {
+        let mut v = self.scratch.ivecs.pop().unwrap_or_default();
+        if v.len() < len {
+            v.resize(len, fill);
+        }
+        v[..len].fill(fill);
+        v
+    }
+
+    /// Borrow an index vector of at least `len` elements, with arbitrary
+    /// contents. For buffers the caller fully writes before reading, this
+    /// skips a fill that `vec![0; len]` would get for free from the OS's
+    /// zero pages but a recycled buffer would have to memset.
+    pub fn take_ivec_uninit(&mut self, len: usize) -> Vec<Idx> {
+        let mut v = self.scratch.ivecs.pop().unwrap_or_default();
+        if v.len() < len {
+            v.resize(len, 0);
+        }
+        v
+    }
+
+    /// Return an index vector to the pool. Skipping this is a missed reuse,
+    /// not a bug.
+    pub fn give_ivec(&mut self, v: Vec<Idx>) {
+        self.scratch.ivecs.push(v);
+    }
+
+    /// Borrow a cleared priority queue from the pool.
+    pub fn take_pqueue(&mut self, max_nodes: usize) -> PQueue {
+        let mut pq = self.scratch.pqueues.pop().unwrap_or_default();
+        pq.reset_for(max_nodes);
+        pq
+    }
+
+    /// Return a queue to the pool. Skipping this is a missed reuse, not a bug.
+    pub fn give_pqueue(&mut self, pq: PQueue) {
+        self.scratch.pqueues.push(pq);
     }
 
     pub fn reset_neighbor_pool(&mut self) {

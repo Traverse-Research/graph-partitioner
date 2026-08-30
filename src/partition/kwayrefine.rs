@@ -39,13 +39,15 @@ pub fn refine_kway(ctrl: &mut Control, graph: &mut GraphData, levels: &mut [Grap
         if level_idx > 0 {
             let (left, right) = levels.split_at_mut(level_idx);
             let finer = &mut left[level_idx - 1];
-            let coarser = &right[0]; // = levels[level_idx]
+            let coarser = &mut right[0]; // = levels[level_idx]
             project_kway_partition(ctrl, finer, coarser);
+            coarser.release();
         }
     }
 
     // Final projection: from levels[0] to graph (finest)
     project_kway_partition(ctrl, graph, &levels[0]);
+    levels[0].release();
 
     // Balance check at finest level
     if 2 * nlevels >= nlevels && !is_balanced(ctrl, graph, 0.02) {

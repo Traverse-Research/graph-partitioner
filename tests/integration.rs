@@ -705,3 +705,82 @@ fn diagnostic_dual_sweep() {
         }
     }
 }
+
+// ========= Meshlet-DAG shaped tests =========
+//
+// The cook partitions cluster-adjacency graphs into `nvertices / ~3` groups.
+// Large `nparts` pushes essentially all the work through
+// `mlevel_recursive_bisection`, a path the small fixtures above barely touch.
+// These guard the coarsening/contraction hot path against quality regressions:
+// bit-identical to C METIS means identical edge cut and identical balance.
+
+#[test]
+fn meshlet_cluster_64x64_1024parts() {
+    let (xadj, adjncy, adjwgt) = meshlet_cluster_graph(64, 64);
+    compare_weighted_kway(&xadj, &adjncy, &adjwgt, 1024, 42);
+}
+
+#[test]
+fn meshlet_cluster_64x64_128parts() {
+    let (xadj, adjncy, adjwgt) = meshlet_cluster_graph(64, 64);
+    compare_weighted_kway(&xadj, &adjncy, &adjwgt, 128, 7);
+}
+
+#[test]
+fn meshlet_cluster_100x100_2500parts() {
+    let (xadj, adjncy, adjwgt) = meshlet_cluster_graph(100, 100);
+    compare_weighted_kway(&xadj, &adjncy, &adjwgt, 2500, 42);
+}
+
+/// `part_recursive` is *not* bit-identical to C METIS at this scale (it lands a
+/// slightly better cut: 11749 vs 11960). That divergence predates this
+/// benchmark; the golden below pins our own output so refactors of the
+/// coarsening path cannot silently perturb it, and the assertions bound
+/// quality against C METIS.
+#[test]
+fn meshlet_cluster_recursive_64x64_256parts() {
+    let (xadj, adjncy, adjwgt) = meshlet_cluster_graph(64, 64);
+    let n = xadj.len() - 1;
+    let nparts = 256;
+    let mut c_part = vec![0i32; n];
+    let mut r_part = vec![0i32; n];
+
+    let c_cut = metis::Graph::new(1, nparts, &xadj, &adjncy)
+        .unwrap()
+        .set_adjwgt(&adjwgt)
+        .set_option(metis::option::Seed(42))
+        .part_recursive(&mut c_part)
+        .unwrap();
+    let r_cut = graph_partitioner::Graph::new(1, nparts, &xadj, &adjncy)
+        .unwrap()
+        .set_edge_weights(&adjwgt)
+        .seed(42)
+        .part_recursive(&mut r_part)
+        .unwrap();
+
+    assert_eq!(
+        r_cut, 11749,
+        "recursive: cut drifted from the recorded golden"
+    );
+    assert!(
+        r_cut <= c_cut,
+        "recursive: cut regressed past C METIS ({r_cut} > {c_cut})"
+    );
+    // Recursive bisection compounds ufactor=1 over log2(nparts) levels.
+    assert_balanced(&r_part, nparts, n, 1.2);
+}
+
+/// Every part must be non-empty and within `tolerance` of the ideal size.
+fn assert_balanced(part: &[i32], nparts: i32, n: usize, tolerance: f64) {
+    let mut counts = vec![0usize; nparts as usize];
+    for &p in part {
+        assert!(p >= 0 && p < nparts, "partition id {p} out of range");
+        counts[p as usize] += 1;
+    }
+    let ideal = n as f64 / nparts as f64;
+    let max = *counts.iter().max().unwrap();
+    assert!(
+        max as f64 <= ideal * tolerance + 1.0,
+        "imbalanced: largest part {max}, ideal {ideal:.1}, tolerance {tolerance}"
+    );
+}

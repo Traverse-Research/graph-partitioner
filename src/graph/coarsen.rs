@@ -1,4 +1,4 @@
-use crate::ctrl::Control;
+use crate::ctrl::{grow_to, Control};
 use crate::graph::contract;
 use crate::graph::GraphData;
 use crate::types::Idx;
@@ -35,69 +35,72 @@ pub fn coarsen_graph(ctrl: &mut Control, graph: &mut GraphData) -> Vec<GraphData
     let mut levels: Vec<GraphData> = Vec::with_capacity(16);
     let mut cur_eqewgts = eqewgts;
 
-    // First iteration: match and coarsen the finest graph
-    {
-        let num_vertices = graph.num_vertices as usize;
-        graph.coarse_map = vec![0; num_vertices];
-
-        if ctrl.coarsen_type == 1 && !cur_eqewgts && graph.num_edges > 0 {
-            matchingshem(ctrl, graph);
-        } else {
-            matchingrm(ctrl, graph);
-        }
-
-        let cnum_vertices = graph.coarse_map.iter().copied().max().unwrap_or(-1) + 1;
-        let coarse = contract::create_coarse_graph(ctrl, graph, cnum_vertices);
+    // The first pass coarsens the finest graph; each later one coarsens the
+    // level most recently pushed into the arena.
+    loop {
+        let g = match levels.last_mut() {
+            None => &mut *graph,
+            Some(last) => last,
+        };
+        let num_vertices = g.num_vertices;
+        let coarse = coarsen_one_level(ctrl, g, cur_eqewgts);
 
         let continue_coarsening = coarse.num_vertices > ctrl.coarsen_to
-            && (coarse.num_vertices as f64) < COARSEN_FRACTION * graph.num_vertices as f64
+            && (coarse.num_vertices as f64) < COARSEN_FRACTION * num_vertices as f64
             && coarse.num_edges > coarse.num_vertices / 2;
 
         levels.push(coarse);
+        cur_eqewgts = false;
 
         if !continue_coarsening {
             return levels;
         }
-        cur_eqewgts = false;
     }
-
-    // Subsequent iterations: coarsen the last level in the arena
-    loop {
-        let g = levels.last_mut().unwrap();
-        let num_vertices = g.num_vertices as usize;
-        g.coarse_map = vec![0; num_vertices];
-
-        if ctrl.coarsen_type == 1 && !cur_eqewgts && g.num_edges > 0 {
-            matchingshem(ctrl, g);
-        } else {
-            matchingrm(ctrl, g);
-        }
-
-        let cnum_vertices = g.coarse_map.iter().copied().max().unwrap_or(-1) + 1;
-        let coarse = contract::create_coarse_graph(ctrl, g, cnum_vertices);
-
-        let continue_coarsening = coarse.num_vertices > ctrl.coarsen_to
-            && (coarse.num_vertices as f64) < COARSEN_FRACTION * g.num_vertices as f64
-            && coarse.num_edges > coarse.num_vertices / 2;
-
-        levels.push(coarse);
-
-        if !continue_coarsening {
-            break;
-        }
-    }
-
-    levels
 }
 
-/// Sorted Heavy Edge Matching (SHEM).
-fn matchingshem(ctrl: &mut Control, graph: &mut GraphData) {
+/// Match `g` and contract it into one coarser graph.
+fn coarsen_one_level(ctrl: &mut Control, g: &mut GraphData, eqewgts: bool) -> GraphData {
+    let num_vertices = g.num_vertices as usize;
+
+    // The renumbering pass at the end of matching rewrites every entry, so
+    // `coarse_map` only has to be the right length.
+    g.coarse_map.clear();
+    g.coarse_map.resize(num_vertices, 0);
+
+    let shem = ctrl.coarsen_type == 1 && !eqewgts && g.num_edges > 0;
+    matching(ctrl, g, shem);
+
+    let cnum_vertices = g.coarse_map.iter().copied().max().unwrap_or(-1) + 1;
+
+    // Borrow the partner array out of the scratch for the contraction.
+    let m = std::mem::take(&mut ctrl.scratch.matching);
+    let coarse = contract::create_coarse_graph(ctrl, g, &m[..num_vertices], cnum_vertices);
+    ctrl.scratch.matching = m;
+    coarse
+}
+
+/// Vertex matching. With `shem` this is Sorted Heavy Edge Matching (take the
+/// heaviest eligible neighbour); otherwise Random Matching (take the first).
+///
+/// Writes `graph.coarse_map`, and leaves the partner array in
+/// `ctrl.scratch.matching`.
+fn matching(ctrl: &mut Control, graph: &mut GraphData, shem: bool) {
     let num_vertices = graph.num_vertices as usize;
     let ncon = graph.num_constraints as usize;
 
-    let mut matching = vec![UNMATCHED; num_vertices];
-    let mut perm = vec![0 as Idx; num_vertices];
-    let mut tperm = vec![0 as Idx; num_vertices];
+    // Buffers come out of the scratch so the recursive-bisection tree does not
+    // allocate four vectors per level per node.
+    let mut matching = std::mem::take(&mut ctrl.scratch.matching);
+    let mut perm = std::mem::take(&mut ctrl.scratch.perm);
+    let mut tperm = std::mem::take(&mut ctrl.scratch.tperm);
+    let mut degrees = std::mem::take(&mut ctrl.scratch.degrees);
+
+    // `matching` has to start out all-UNMATCHED; the rest are fully written below.
+    matching.clear();
+    matching.resize(num_vertices, UNMATCHED);
+    grow_to(&mut perm, num_vertices);
+    grow_to(&mut tperm, num_vertices);
+    grow_to(&mut degrees, num_vertices);
 
     // Create degree-biased random permutation
     // Step 1: random permutation of tperm
@@ -114,16 +117,21 @@ fn matchingshem(ctrl: &mut Control, graph: &mut GraphData) {
     };
     let avgdegree = avgdegree.max(1);
 
-    let mut degrees = vec![0 as Idx; num_vertices];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..num_vertices {
+    for (i, d) in degrees[..num_vertices].iter_mut().enumerate() {
         let deg = graph.xadj[i + 1] - graph.xadj[i];
         let bnum = ((1.0 + deg as f64).sqrt()) as Idx;
-        degrees[i] = bnum.min(avgdegree);
+        *d = bnum.min(avgdegree);
     }
 
     // Bucket sort tperm by degrees (stable, increasing)
-    bucket_sort_perm(num_vertices, avgdegree, &degrees, &tperm, &mut perm);
+    bucket_sort_perm(
+        num_vertices,
+        avgdegree,
+        &degrees,
+        &tperm,
+        &mut perm,
+        &mut ctrl.scratch.bucket_counts,
+    );
 
     let mut cnum_vertices: Idx = 0;
     let mut last_unmatched = 0usize;
@@ -138,15 +146,11 @@ fn matchingshem(ctrl: &mut Control, graph: &mut GraphData) {
         let mut maxidx: i64 = i as i64;
 
         // Weight guard: skip if already at max_vertex_weight
-        let mut at_max = false;
-        if ncon == 1 {
-            if graph.vertex_weights[i] >= ctrl.max_vertex_weight[0] {
-                at_max = true;
-            }
+        let at_max = if ncon == 1 {
+            graph.vertex_weights[i] >= ctrl.max_vertex_weight[0]
         } else {
-            at_max =
-                (0..ncon).all(|j| graph.vertex_weights[i * ncon + j] >= ctrl.max_vertex_weight[j]);
-        }
+            (0..ncon).all(|j| graph.vertex_weights[i * ncon + j] >= ctrl.max_vertex_weight[j])
+        };
 
         if at_max {
             // Self-match
@@ -155,50 +159,83 @@ fn matchingshem(ctrl: &mut Control, graph: &mut GraphData) {
             maxidx =
                 find_island_partner(&perm, &matching, &mut last_unmatched, num_vertices, i) as i64;
         } else {
-            // SHEM: find heaviest unmatched neighbor
-            let mut maxwgt: Idx = -1;
-            maxidx = -1; // Will be set to partner or UNMATCHED for 2-hop candidate
+            maxidx = -1; // Will be set to a partner, or UNMATCHED for a 2-hop candidate
 
             let ki_start = graph.xadj[i] as usize;
             let ki_end = graph.xadj[i + 1] as usize;
             let adj_slice = &graph.adjacency[ki_start..ki_end];
             let ewgt_slice = &graph.edge_weights[ki_start..ki_end];
 
-            if ncon == 1 {
-                let max_vw0 = ctrl.max_vertex_weight[0];
-                let vw_i = graph.vertex_weights[i];
-                for (a, &ew) in adj_slice.iter().zip(ewgt_slice) {
-                    let j = *a as usize;
-                    if matching[j] == UNMATCHED
-                        && maxwgt < ew
-                        && vw_i + graph.vertex_weights[j] <= max_vw0
-                    {
-                        maxidx = j as i64;
-                        maxwgt = ew;
+            match (shem, ncon == 1) {
+                (true, true) => {
+                    let max_vw0 = ctrl.max_vertex_weight[0];
+                    let vw_i = graph.vertex_weights[i];
+                    let mut maxwgt: Idx = -1;
+                    for (a, &ew) in adj_slice.iter().zip(ewgt_slice) {
+                        let j = *a as usize;
+                        if matching[j] == UNMATCHED
+                            && maxwgt < ew
+                            && vw_i + graph.vertex_weights[j] <= max_vw0
+                        {
+                            maxidx = j as i64;
+                            maxwgt = ew;
+                        }
                     }
                 }
-            } else {
-                for (a, &ew) in adj_slice.iter().zip(ewgt_slice) {
-                    let j = *a as usize;
-                    if matching[j] == UNMATCHED
-                        && ivec_le_sum(ncon, &graph.vertex_weights, i, j, &ctrl.max_vertex_weight)
-                        && maxwgt < ew
-                    {
-                        maxidx = j as i64;
-                        maxwgt = ew;
+                (true, false) => {
+                    let mut maxwgt: Idx = -1;
+                    for (a, &ew) in adj_slice.iter().zip(ewgt_slice) {
+                        let j = *a as usize;
+                        if matching[j] == UNMATCHED
+                            && ivec_le_sum(
+                                ncon,
+                                &graph.vertex_weights,
+                                i,
+                                j,
+                                &ctrl.max_vertex_weight,
+                            )
+                            && maxwgt < ew
+                        {
+                            maxidx = j as i64;
+                            maxwgt = ew;
+                        }
+                    }
+                }
+                (false, true) => {
+                    let max_vw0 = ctrl.max_vertex_weight[0];
+                    let vw_i = graph.vertex_weights[i];
+                    for a in adj_slice {
+                        let j = *a as usize;
+                        if matching[j] == UNMATCHED && vw_i + graph.vertex_weights[j] <= max_vw0 {
+                            maxidx = j as i64;
+                            break;
+                        }
+                    }
+                }
+                (false, false) => {
+                    for a in adj_slice {
+                        let j = *a as usize;
+                        if matching[j] == UNMATCHED
+                            && ivec_le_sum(
+                                ncon,
+                                &graph.vertex_weights,
+                                i,
+                                j,
+                                &ctrl.max_vertex_weight,
+                            )
+                        {
+                            maxidx = j as i64;
+                            break;
+                        }
                     }
                 }
             }
 
             if maxidx == -1 {
                 // Check if 2-hop candidate
-                if ncon == 1 {
-                    if 2 * graph.vertex_weights[i] < ctrl.max_vertex_weight[0] {
-                        nunmatched += 1;
-                        maxidx = UNMATCHED as i64;
-                    } else {
-                        maxidx = i as i64;
-                    }
+                if ncon == 1 && 2 * graph.vertex_weights[i] < ctrl.max_vertex_weight[0] {
+                    nunmatched += 1;
+                    maxidx = UNMATCHED as i64;
                 } else {
                     maxidx = i as i64;
                 }
@@ -218,9 +255,8 @@ fn matchingshem(ctrl: &mut Control, graph: &mut GraphData) {
     // 2-hop matching
     if !ctrl.disable_2hop && nunmatched as f64 > UNMATCHED_THRESHOLD_2HOP * num_vertices as f64 {
         matching2hop(
-            ctrl,
             graph,
-            &perm,
+            &perm[..num_vertices],
             &mut matching,
             &mut cnum_vertices,
             &mut nunmatched,
@@ -242,146 +278,10 @@ fn matchingshem(ctrl: &mut Control, graph: &mut GraphData) {
         }
     }
 
-    graph.matching = matching;
-}
-
-/// Random Matching (RM).
-fn matchingrm(ctrl: &mut Control, graph: &mut GraphData) {
-    let num_vertices = graph.num_vertices as usize;
-    let ncon = graph.num_constraints as usize;
-
-    let mut matching = vec![UNMATCHED; num_vertices];
-    let mut perm = vec![0 as Idx; num_vertices];
-    let mut tperm = vec![0 as Idx; num_vertices];
-
-    let nshuffles = num_vertices / 8;
-    ctrl.rng
-        .rand_array_permute_with_nshuffles(num_vertices, &mut tperm, 0, nshuffles, true);
-
-    // C METIS: avgdegree = 4.0*(xadj[num_vertices]/num_vertices) — integer division first
-    let avgdegree = if num_vertices > 0 && graph.num_edges > 0 {
-        (4.0 * (graph.num_edges / graph.num_vertices) as f64) as Idx
-    } else {
-        1
-    };
-    let avgdegree = avgdegree.max(1);
-
-    let mut degrees = vec![0 as Idx; num_vertices];
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..num_vertices {
-        let deg = graph.xadj[i + 1] - graph.xadj[i];
-        degrees[i] = ((1.0 + deg as f64).sqrt() as Idx).min(avgdegree);
-    }
-
-    bucket_sort_perm(num_vertices, avgdegree, &degrees, &tperm, &mut perm);
-
-    let mut cnum_vertices: Idx = 0;
-    let mut last_unmatched = 0usize;
-    let mut nunmatched = 0;
-
-    for pi in 0..num_vertices {
-        let i = perm[pi] as usize;
-        if matching[i] != UNMATCHED {
-            continue;
-        }
-
-        let mut maxidx: i64 = i as i64;
-
-        let mut at_max = false;
-        if ncon == 1 {
-            if graph.vertex_weights[i] >= ctrl.max_vertex_weight[0] {
-                at_max = true;
-            }
-        } else {
-            at_max =
-                (0..ncon).all(|j| graph.vertex_weights[i * ncon + j] >= ctrl.max_vertex_weight[j]);
-        }
-
-        if at_max {
-            // Self-match
-        } else if graph.xadj[i] == graph.xadj[i + 1] {
-            maxidx =
-                find_island_partner(&perm, &matching, &mut last_unmatched, num_vertices, i) as i64;
-        } else {
-            // RM: find first valid unmatched neighbor
-            maxidx = -1;
-
-            let ki_start = graph.xadj[i] as usize;
-            let ki_end = graph.xadj[i + 1] as usize;
-            let adj_slice = &graph.adjacency[ki_start..ki_end];
-
-            if ncon == 1 {
-                let max_vw0 = ctrl.max_vertex_weight[0];
-                let vw_i = graph.vertex_weights[i];
-                for a in adj_slice {
-                    let j = *a as usize;
-                    if matching[j] == UNMATCHED && vw_i + graph.vertex_weights[j] <= max_vw0 {
-                        maxidx = j as i64;
-                        break;
-                    }
-                }
-            } else {
-                for a in adj_slice {
-                    let j = *a as usize;
-                    if matching[j] == UNMATCHED
-                        && ivec_le_sum(ncon, &graph.vertex_weights, i, j, &ctrl.max_vertex_weight)
-                    {
-                        maxidx = j as i64;
-                        break;
-                    }
-                }
-            }
-
-            if maxidx == -1 {
-                if ncon == 1 {
-                    if 2 * graph.vertex_weights[i] < ctrl.max_vertex_weight[0] {
-                        nunmatched += 1;
-                        maxidx = UNMATCHED as i64;
-                    } else {
-                        maxidx = i as i64;
-                    }
-                } else {
-                    maxidx = i as i64;
-                }
-            }
-        }
-
-        if maxidx != UNMATCHED as i64 {
-            let maxidx = if maxidx < 0 { i } else { maxidx as usize };
-            graph.coarse_map[i] = cnum_vertices;
-            graph.coarse_map[maxidx] = cnum_vertices;
-            matching[i] = maxidx as Idx;
-            matching[maxidx] = i as Idx;
-            cnum_vertices += 1;
-        }
-    }
-
-    if !ctrl.disable_2hop && nunmatched as f64 > UNMATCHED_THRESHOLD_2HOP * num_vertices as f64 {
-        matching2hop(
-            ctrl,
-            graph,
-            &perm,
-            &mut matching,
-            &mut cnum_vertices,
-            &mut nunmatched,
-        );
-    }
-
-    let mut new_cnum_vertices: Idx = 0;
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..num_vertices {
-        if matching[i] == UNMATCHED {
-            matching[i] = i as Idx;
-            graph.coarse_map[i] = new_cnum_vertices;
-            new_cnum_vertices += 1;
-        } else if i as Idx <= matching[i] {
-            graph.coarse_map[i] = new_cnum_vertices;
-            graph.coarse_map[matching[i] as usize] = new_cnum_vertices;
-            new_cnum_vertices += 1;
-        }
-    }
-
-    graph.matching = matching;
+    ctrl.scratch.matching = matching;
+    ctrl.scratch.perm = perm;
+    ctrl.scratch.tperm = tperm;
+    ctrl.scratch.degrees = degrees;
 }
 
 /// Find an island (degree-0) partner by scanning forward in perm.
@@ -404,7 +304,6 @@ fn find_island_partner(
 
 /// 2-hop matching for pathological cases.
 fn matching2hop(
-    _ctrl: &mut Control,
     graph: &mut GraphData,
     perm: &[Idx],
     matching: &mut [Idx],
@@ -647,16 +546,24 @@ fn ivec_le_sum(
 }
 
 /// Bucket sort: sort input by increasing keys, producing perm.
-fn bucket_sort_perm(n: usize, max_key: Idx, keys: &[Idx], input: &[Idx], output: &mut [Idx]) {
+fn bucket_sort_perm(
+    n: usize,
+    max_key: Idx,
+    keys: &[Idx],
+    input: &[Idx],
+    output: &mut [Idx],
+    counts: &mut Vec<usize>,
+) {
     let nbuckets = max_key as usize + 1;
-    let mut counts = vec![0usize; nbuckets];
+    counts.clear();
+    counts.resize(nbuckets, 0);
 
     for i in 0..n {
         counts[keys[input[i] as usize] as usize] += 1;
     }
 
     let mut sum = 0;
-    for c in &mut counts {
+    for c in counts.iter_mut() {
         let prev = *c;
         *c = sum;
         sum += prev;
